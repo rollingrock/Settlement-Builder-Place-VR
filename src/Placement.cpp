@@ -410,7 +410,7 @@ namespace Placement
 							rel.entry[2][1] = 2.0f * (yz + wx);
 							rel.entry[2][2] = 1.0f - 2.0f * (xx + yy);
 
-							RE::NiMatrix3 final = rel;
+							RE::NiMatrix3 finalRot = rel;
 
 							// Apply root's original rotation on top (like pivot case does)
 							if (g_state.hasRootOriginalLocalRotate) {
@@ -418,20 +418,21 @@ namespace Placement
 								for (int r = 0; r < 3; ++r) {
 									for (int c = 0; c < 3; ++c) {
 										out.entry[r][c] =
-											final.entry[r][0] * g_state.rootOriginalLocalRotate.entry[0][c] +
-											final.entry[r][1] * g_state.rootOriginalLocalRotate.entry[1][c] +
-											final.entry[r][2] * g_state.rootOriginalLocalRotate.entry[2][c];
+											finalRot.entry[r][0] * g_state.rootOriginalLocalRotate.entry[0][c] +
+											finalRot.entry[r][1] * g_state.rootOriginalLocalRotate.entry[1][c] +
+											finalRot.entry[r][2] * g_state.rootOriginalLocalRotate.entry[2][c];
 									}
 								}
-								final = out;
+								finalRot = out;
 							}
 
-							// Set both position and rotation directly on the scene graph node
+							// During preview: only manipulate scene graph directly
+							// Do NOT call SetPosition/MoveHavok here - those are for final placement
+							// SetPosition updates internal ref data which fights with scene graph manipulation
 							root3D->local.translate = originPos;
-							root3D->local.rotate = final;
+							root3D->local.rotate = finalRot;
 
 							// Update scene graph to propagate local -> world transforms
-							// This avoids Update3DPosition which overwrites rotation from stored Euler angles
 							RE::NiUpdateData updateData;
 							root3D->Update(updateData);
 						}
@@ -725,25 +726,107 @@ namespace Placement
 		if (!preview3D || !final3D)
 			return false;
 
+		// Debug: Log both scene graph and ref positions
+		logger::info("ApplyPreviewTransforms: preview 3D world pos ({}, {}, {})",
+			preview3D->world.translate.x,
+			preview3D->world.translate.y,
+			preview3D->world.translate.z);
+		logger::info("ApplyPreviewTransforms: preview ref GetPosition ({}, {}, {})",
+			previewRef->GetPositionX(),
+			previewRef->GetPositionY(),
+			previewRef->GetPositionZ());
+		logger::info("ApplyPreviewTransforms: final 3D world pos BEFORE ({}, {}, {})",
+			final3D->world.translate.x,
+			final3D->world.translate.y,
+			final3D->world.translate.z);
+
 		auto* previewPivot = FindPivotNode(previewRef);
 		auto* finalPivot = FindPivotNode(finalRef);
 
 		if (previewPivot && finalPivot) {
 			// child-pivot case: copy pivot node's local rotation
+			logger::info("ApplyPreviewTransforms: child-pivot case");
 			finalPivot->local.rotate = previewPivot->local.rotate;
 			finalRef->Update3DPosition(true);
+			finalRef->MoveHavok(true);
 			return true;
 		}
 
 		// root-only / no pivot: copy transforms directly from scene graph
-		// We use local.translate/rotate because our placement code sets those directly
-		// and avoids Update3DPosition which would overwrite them from stale Euler angles
-		final3D->local.translate = preview3D->local.translate;
-		final3D->local.rotate = preview3D->local.rotate;
+		logger::info("ApplyPreviewTransforms: root-only case");
 
-		// Update scene graph to propagate local -> world
-		RE::NiUpdateData updateData;
-		final3D->Update(updateData);
+		// Get the world position from preview's scene graph (this is the VR placement position)
+		RE::NiPoint3 targetPos = preview3D->world.translate;
+
+		// Debug: log full preview rotation matrix
+		const auto& prevRot = preview3D->local.rotate;
+		logger::info("ApplyPreviewTransforms: preview rotation matrix:");
+		logger::info("  row0=({}, {}, {})", prevRot.entry[0][0], prevRot.entry[0][1], prevRot.entry[0][2]);
+		logger::info("  row1=({}, {}, {})", prevRot.entry[1][0], prevRot.entry[1][1], prevRot.entry[1][2]);
+		logger::info("  row2=({}, {}, {})", prevRot.entry[2][0], prevRot.entry[2][1], prevRot.entry[2][2]);
+
+		// Skyrim's Update3DPosition builds matrix as TRANSPOSE of what we store
+		// So we need to extract Euler angles from the TRANSPOSED preview matrix
+		// to get angles that Update3DPosition will turn back into our original matrix
+		//
+		// For Skyrim's convention (extracting from transpose):
+		//   pitch (X) = atan2(R[1][2], R[2][2])   (using column 2)
+		//   roll (Y) = asin(-R[0][2])
+		//   yaw (Z) = atan2(R[0][1], R[0][0])     (using row 0)
+		float pitch = std::atan2(prevRot.entry[1][2], prevRot.entry[2][2]);
+		float roll = std::asin(std::clamp(-prevRot.entry[0][2], -1.0f, 1.0f));
+		float yaw = std::atan2(prevRot.entry[0][1], prevRot.entry[0][0]);
+
+		logger::info("ApplyPreviewTransforms: extracted angles (rad) pitch={}, roll={}, yaw={}",
+			pitch, roll, yaw);
+
+		// 1) Set the ref's stored position
+		finalRef->SetPosition(targetPos);
+		logger::info("ApplyPreviewTransforms: called SetPosition({}, {}, {})",
+			targetPos.x, targetPos.y, targetPos.z);
+
+		// 2) Set the ref's stored angles (so Update3DPosition uses correct rotation)
+		//    Skyrim stores angles in radians internally
+		finalRef->data.angle.x = pitch;
+		finalRef->data.angle.y = roll;
+		finalRef->data.angle.z = yaw;
+		logger::info("ApplyPreviewTransforms: set data.angle to ({}, {}, {})",
+			pitch, roll, yaw);
+
+		// 3) Call Update3DPosition with warp=true to rebuild scene graph AND sync Havok
+		//    This should now use our angles since we set data.angle
+		finalRef->Update3DPosition(true);
+
+		// 4) Force Havok sync
+		finalRef->MoveHavok(true);
+
+		// Debug: Check final position and rotation
+		logger::info("ApplyPreviewTransforms: final 3D world pos AFTER ({}, {}, {})",
+			final3D->world.translate.x,
+			final3D->world.translate.y,
+			final3D->world.translate.z);
+		logger::info("ApplyPreviewTransforms: final ref GetPosition AFTER ({}, {}, {})",
+			finalRef->GetPositionX(),
+			finalRef->GetPositionY(),
+			finalRef->GetPositionZ());
+		logger::info("ApplyPreviewTransforms: final ref GetAngle AFTER ({}, {}, {})",
+			finalRef->GetAngleX(),
+			finalRef->GetAngleY(),
+			finalRef->GetAngleZ());
+
+		// Debug: log full final rotation matrix
+		const auto& finalRot = final3D->local.rotate;
+		logger::info("ApplyPreviewTransforms: final rotation matrix:");
+		logger::info("  row0=({}, {}, {})", finalRot.entry[0][0], finalRot.entry[0][1], finalRot.entry[0][2]);
+		logger::info("  row1=({}, {}, {})", finalRot.entry[1][0], finalRot.entry[1][1], finalRot.entry[1][2]);
+		logger::info("  row2=({}, {}, {})", finalRot.entry[2][0], finalRot.entry[2][1], finalRot.entry[2][2]);
+
+		// Debug: Check collision object
+		if (auto* collisionObj = final3D->GetCollisionObject()) {
+			logger::info("ApplyPreviewTransforms: collision object exists on final");
+		} else {
+			logger::warn("ApplyPreviewTransforms: NO collision object on final!");
+		}
 
 		return true;
 	}
